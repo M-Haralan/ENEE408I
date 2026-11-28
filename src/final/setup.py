@@ -27,7 +27,8 @@ setup(
             'alarm_node = final.alarm_node:main',
             'alarm_goal = final.alarm_goal_node:main',
             'dstar_nav = final.dstar_navigation_kindanotatgoal:main',
-            'dstar_monitor = final.dstar_cartographer:main'
+            'dstar_monitor = final.dstar_cartographer:main',
+            'water_pump_node = final.water_pump_node:main'
         ],
     },
 )
