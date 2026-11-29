@@ -29,7 +29,7 @@ import Jetson.GPIO as GPIO
 class WaterPump(Node):
     def __init__(self):
         super().__init__("water_pump")
-        self.pin = int(self.declare_parameter("pin", 12).value)
+        self.pin = int(self.declare_parameter("pin", 7).value)
         self.duration = float(self.declare_parameter("on_duration", 2.0).value)
 
         GPIO.setwarnings(False)

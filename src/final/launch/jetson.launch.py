@@ -35,7 +35,7 @@ def generate_launch_description():
         DeclareLaunchArgument('report_topic', default_value='/fire_reports'),
         DeclareLaunchArgument('alarm_template', default_value=os.path.join(share, 'alarm_template.npz')),
         DeclareLaunchArgument('mic_name', default_value='C270', description='part of the microphone name'),
-        DeclareLaunchArgument('pump_pin', default_value='12', description='BOARD pin of the pump MOSFET'),
+        DeclareLaunchArgument('pump_pin', default_value='7', description='BOARD pin of the pump MOSFET'),
         DeclareLaunchArgument('forward_speed', default_value='0.06'),
         DeclareLaunchArgument('navigate_timeout', default_value='180.0',
                               description='s; give up reaching a fire and move on (0 = never)'),

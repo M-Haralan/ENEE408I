@@ -4,12 +4,19 @@
 Receives per-frame YOLO detections over HTTP from scripts/fire_detector.py (running
 on the Jetson host) and drives the robot:
 
-  SEARCH   spin in place until a "fire" box (conf >= min_conf) is seen. After
-           `search_timeout_s` (default 60 s, ~4 turns) without one: give up -> DONE
-  APPROACH steer to centre the highest-confidence fire box, driving forward while
-           it is visible. A frame without a fire box stops forward motion (no
-           steering either); only `lost_frames_done` consecutive frames without one
-           (default 30) count as "close enough". Seeing fire again resets the count.
+  SEARCH   spin in place until a "fire" box with conf >= lock_conf (0.60) is seen, then
+           lock onto the highest-confidence one. A weaker fire box (>= track_conf, 0.25)
+           pauses the spin for `hint_pause_frames` (10) to see if confidence rises; if it
+           doesn't, weak boxes are ignored for `hint_cooldown_frames` (20) so the search
+           moves on. After `search_timeout_s` (60 s) of searching: give up -> DONE.
+  APPROACH steer to centre the locked box and drive forward while it is visible. Once
+           locked, boxes down to track_conf keep the lock (the one nearest the last
+           tracked box wins). A frame without a box stops all motion.
+           Close enough (-> SPRAY) only when the box is >= close_width_frac (30%) of the
+           image width for `close_frames` (3) frames in a row, or if the fire is lost
+           for `lost_frames` (60) frames after having been that wide. Lost for 60
+           frames without ever being close -> back to SEARCH, spinning toward the side
+           where the fire was last seen. Water is never sprayed without being close.
   SPRAY    publish True on /water, then wait `spray_wait_s` for the pump to run
   BACKUP   reverse `backup_m` (default 0.10 m), measured on /odom
   -> back to SEARCH; after `max_fires` (default 2) completed cycles: DONE, stopped.
@@ -97,8 +104,13 @@ class FireSeek(Node):
         super().__init__('fire_seek')
         p = lambda name, default: self.declare_parameter(name, default).value
         self.target_label = p('target_label', 'fire')
-        self.min_conf = float(p('min_conf', 0.75))
-        self.lost_frames_done = int(p('lost_frames_done', 30))
+        self.lock_conf = float(p('lock_conf', 0.60))      # needed to lock onto a fire
+        self.track_conf = float(p('track_conf', 0.25))    # enough to keep a lock / pause the search
+        self.lost_frames = int(p('lost_frames', 60))
+        self.close_width_frac = float(p('close_width_frac', 0.30))
+        self.close_frames = int(p('close_frames', 3))
+        self.hint_pause_frames = int(p('hint_pause_frames', 10))
+        self.hint_cooldown_frames = int(p('hint_cooldown_frames', 20))
         self.max_fires = int(p('max_fires', 2))
         self.search_speed = float(p('search_speed', 0.4))          # rad/s
         self.search_direction = float(p('search_direction', 1.0))  # +1 CCW, -1 CW
@@ -127,11 +139,13 @@ class FireSeek(Node):
         self.state = self.SEARCH
         self.state_since = time.monotonic()
         self.search_elapsed = 0.0
+        self.spin_sign = self.search_direction
         self.fires_done = 0
         self.lost_count = 0
         self.last_frame_at = None
         self.error = None          # normalised horizontal error of the tracked box, -1..1
         self.target_visible = False
+        self.reset_tracking()
         self.odom_xy = None
         self.odom_at = 0.0
         self.backup_start_xy = None
@@ -146,41 +160,102 @@ class FireSeek(Node):
         self.odom_xy = (msg.pose.pose.position.x, msg.pose.pose.position.y)
         self.odom_at = time.monotonic()
 
-    def best_fire(self, payload):
-        boxes = [d for d in payload['detections']
-                 if d.get('label') == self.target_label and float(d.get('conf', 0)) >= self.min_conf]
-        return max(boxes, key=lambda d: float(d['conf'])) if boxes else None
+    def reset_tracking(self):
+        self.lost_count = 0
+        self.close_count = 0         # consecutive frames with the box >= close_width_frac
+        self.was_close = False       # box has been >= close_width_frac during this approach
+        self.peak_width = 0.0
+        self.last_box = None         # (cx, width) of the tracked box, as image fractions
+        self.hint_pause = 0          # SEARCH: frames left to hold still for a weak box
+        self.hint_cooldown = 0       # SEARCH: frames during which weak boxes are ignored
+
+    def fires(self, payload, min_conf):
+        return [d for d in payload['detections']
+                if d.get('label') == self.target_label and float(d.get('conf', 0)) >= min_conf]
+
+    def select_fire(self, payload, width):
+        """Box to steer to this frame, or None. Also returns the best weak box (search hint)."""
+        strong = self.fires(payload, self.lock_conf)
+        if self.state == self.SEARCH:
+            if strong:
+                return max(strong, key=lambda d: float(d['conf'])), None
+            weak = self.fires(payload, self.track_conf)
+            return None, (max(weak, key=lambda d: float(d['conf'])) if weak else None)
+        # Locked: anything >= track_conf keeps the lock; prefer continuity with the last box.
+        boxes = self.fires(payload, self.track_conf)
+        if not boxes:
+            return None, None
+        if self.last_box is None:
+            return max(boxes, key=lambda d: float(d['conf'])), None
+        last_cx = self.last_box[0]
+        return min(boxes, key=lambda d: abs((d['box'][0] + d['box'][2]) / 2.0 / width - last_cx)), None
 
     def handle_frame(self, payload):
         """Advance the state machine by one camera frame."""
         self.last_frame_at = payload['_received']
-        fire = self.best_fire(payload)
+        width = float(payload.get('width', 640)) or 640.0
+        fire, hint = self.select_fire(payload, width)
+        self.target_visible = fire is not None
         if fire is not None:
             x1, _, x2, _ = fire['box']
-            half_w = float(payload.get('width', 640)) / 2.0
             # +1 = box at the right image edge, -1 = left edge
-            self.error = ((x1 + x2) / 2.0 - half_w) / half_w
-        self.target_visible = fire is not None
+            self.error = ((x1 + x2) / 2.0 - width / 2.0) / (width / 2.0)
+            self.last_box = ((x1 + x2) / 2.0 / width, (x2 - x1) / width)
 
-        if self.state == self.SEARCH and fire is not None:
-            self.set_state(self.APPROACH, 'fire seen (conf %.2f)' % float(fire['conf']))
-            self.lost_count = 0
-        elif self.state == self.APPROACH:
+        if self.state == self.SEARCH:
             if fire is not None:
-                if self.lost_count:
-                    self.get_logger().info('Fire re-acquired after %d lost frames' % self.lost_count)
-                self.lost_count = 0
+                self.set_state(self.APPROACH, 'locked onto fire (conf %.2f)' % float(fire['conf']))
+            elif self.hint_pause > 0:
+                self.hint_pause -= 1
+                if self.hint_pause == 0:
+                    self.hint_cooldown = self.hint_cooldown_frames  # didn't firm up; move on
+            elif self.hint_cooldown > 0:
+                self.hint_cooldown -= 1
+            elif hint is not None:
+                self.hint_pause = self.hint_pause_frames
+                self.get_logger().info('Weak fire (conf %.2f); pausing spin for %d frames'
+                                       % (float(hint['conf']), self.hint_pause_frames))
+            return
+
+        if self.state != self.APPROACH:
+            return
+        if fire is not None:
+            if self.lost_count:
+                self.get_logger().info('Fire re-acquired after %d lost frames' % self.lost_count)
+            self.lost_count = 0
+            box_w = self.last_box[1]
+            self.peak_width = max(self.peak_width, box_w)
+            if box_w >= self.close_width_frac:
+                self.close_count += 1
+                self.was_close = True
+                if self.close_count >= self.close_frames:
+                    self.set_state(self.SPRAY, 'fire box %.0f%% of image width: close enough' % (100 * box_w))
             else:
-                self.lost_count += 1
-                if self.lost_count >= self.lost_frames_done:
-                    self.set_state(self.SPRAY, 'no fire for %d frames: close enough' % self.lost_count)
+                self.close_count = 0
+            return
+
+        self.close_count = 0
+        self.lost_count += 1
+        if self.lost_count < self.lost_frames:
+            return
+        if self.was_close:
+            self.set_state(self.SPRAY, 'lost fire for %d frames after being close' % self.lost_count)
+        else:
+            self.set_state(self.SEARCH, 'lost fire for %d frames before getting close (peak width %.0f%%)'
+                           % (self.lost_count, 100 * self.peak_width))
 
     # ------------------------------------------------------------------ state machine
     def set_state(self, state, reason=''):
         self.state = state
         self.state_since = time.monotonic()
         if state == self.SEARCH:
-            self.search_elapsed = 0.0  # seconds actually spent spinning in this search
+            self.search_elapsed = 0.0  # seconds spent searching (detector up)
+            # Spin toward where the fire was last seen, if we just lost it.
+            self.spin_sign = (-1.0 if self.error > 0 else 1.0) if self.error else self.search_direction
+            self.reset_tracking()
+            self.target_visible = False
+        elif state == self.APPROACH:
+            self.reset_tracking()
         self.get_logger().info('-> %s%s' % (state, (' (%s)' % reason) if reason else ''))
         if state == self.SPRAY:
             self.stop()
@@ -193,7 +268,6 @@ class FireSeek(Node):
 
     def reset_mission(self):
         self.fires_done = 0
-        self.lost_count = 0
         self.error, self.target_visible = None, False
         self.set_state(self.SEARCH, 'gained control of /cmd_vel; fire 0/%d' % self.max_fires)
 
@@ -233,11 +307,13 @@ class FireSeek(Node):
                 self.set_state(self.DONE, 'search timed out, %d fires handled' % self.fires_done)
                 self.done_pub.publish(Bool(data=True))
             else:
+                self.error = None
                 self.set_state(self.SEARCH, 'search timed out; fire %d/%d' % (self.fires_done, self.max_fires))
         elif self.state == self.SEARCH:
             if detector_ok:
                 self.search_elapsed += 0.05  # control period; paused while the detector is down
-                cmd.angular.z = self.search_direction * self.search_speed
+                if self.hint_pause == 0:     # hold still while checking a weak detection
+                    cmd.angular.z = self.spin_sign * self.search_speed
             else:
                 self.waiting_notice()
 
@@ -269,7 +345,7 @@ class FireSeek(Node):
                     self.set_state(self.DONE, '%d fires handled' % self.fires_done)
                     self.done_pub.publish(Bool(data=True))
                 else:
-                    self.error, self.target_visible, self.lost_count = None, False, 0
+                    self.error, self.target_visible = None, False
                     self.set_state(self.SEARCH, 'fire %d/%d done' % (self.fires_done, self.max_fires))
             else:
                 cmd.linear.x = -self.backup_speed
