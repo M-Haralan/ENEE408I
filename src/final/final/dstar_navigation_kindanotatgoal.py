@@ -16,6 +16,9 @@ from rclpy.qos import (QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy,
                        qos_profile_sensor_data)
 from tf2_ros import Buffer, TransformListener
 
+from std_msgs.msg import Bool
+
+from final.mission_gate import NAVIGATE, RETURN, MissionGate
 from final.dstar_cartographer import DStarLite, find_frontiers, render_active_path
 
 
@@ -57,7 +60,16 @@ class DStarNavigation(Node):
         self.create_subscription(PoseStamped, '/goal_pose', self.goal_callback, 10)
         # The real LDS driver publishes BEST_EFFORT; a reliable subscriber never matches it.
         self.create_subscription(LaserScan, '/scan', self.scan_callback, qos_profile_sensor_data)
-        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        # With mission_gated:=true (set by laptop.launch.py) this node drives only while
+        # mission_manager is in NAVIGATE (to a fire) or RETURN (to the start) mode;
+        # otherwise /cmd_vel is left to fire_seek.
+        gated = bool(self.declare_parameter('mission_gated', False).value)
+        self.gate = MissionGate(self, [NAVIGATE, RETURN], enabled=gated)
+        self.cmd_pub = self.gate.publisher(Twist, '/cmd_vel', 10)
+        # True once the goal standoff is reached: mission_manager moves to the next phase.
+        self.reached_pub = self.create_publisher(Bool, '/dstar/goal_reached', 10)
+        # True from mission_manager (e.g. navigation timeout): drop the goal and stop.
+        self.create_subscription(Bool, '/dstar/cancel', self.cancel_callback, 10)
         self.path_pub = self.create_publisher(Path, '/dstar_active_path', 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -98,6 +110,13 @@ class DStarNavigation(Node):
         print('Only this node should publish /cmd_vel. No automatic 360-degree scan.')
         print('Goal-directed exploration: prefer visible progress, then safe detours around walls.')
         print(f'Goal standoff: {self.GOAL_STANDOFF_M:.2f} meters from selected goal.')
+
+    def cancel_callback(self, msg):
+        if msg.data and self.goal_xy is not None:
+            print('Goal cancelled by mission_manager. Robot stopped.', flush=True)
+            self.goal_xy = None
+            self.reset_path()
+            self.stop()
 
     def stop(self):
         if rclpy.ok():
@@ -519,6 +538,8 @@ class DStarNavigation(Node):
         return True
 
     def control_step(self):
+        if not self.gate.active:
+            return  # another controller owns /cmd_vel; keep the goal but don't drive
         if self.goal_xy is None:
             self.stop()
             return
@@ -547,6 +568,7 @@ class DStarNavigation(Node):
             if self.goal_visible((x, y), raw, self.map_msg):
                 self.stop()
                 print(f'Safe approach reached: {distance_to_goal:.2f} m from goal with clear line of sight. Robot stopped.', flush=True)
+                self.reached_pub.publish(Bool(data=True))
                 self.goal_xy = None
                 self.reset_path()
                 return

@@ -4,7 +4,8 @@
 Receives per-frame YOLO detections over HTTP from scripts/fire_detector.py (running
 on the Jetson host) and drives the robot:
 
-  SEARCH   spin in place until a "fire" box (conf >= min_conf) is seen
+  SEARCH   spin in place until a "fire" box (conf >= min_conf) is seen. After
+           `search_timeout_s` (default 60 s, ~4 turns) without one: give up -> DONE
   APPROACH steer to centre the highest-confidence fire box, driving forward while
            it is visible. A frame without a fire box stops forward motion (no
            steering either); only `lost_frames_done` consecutive frames without one
@@ -12,6 +13,10 @@ on the Jetson host) and drives the robot:
   SPRAY    publish True on /water, then wait `spray_wait_s` for the pump to run
   BACKUP   reverse `backup_m` (default 0.10 m), measured on /odom
   -> back to SEARCH; after `max_fires` (default 2) completed cycles: DONE, stopped.
+
+Mission gating: with mission_gated:=true (set by jetson.launch.py) the node only drives
+while mission_manager is in SEEK mode, restarts from SEARCH (fire count 0) each time it
+gains control, and publishes True on /fire_seek/done when it reaches DONE.
 
 Safety: if no detection message arrives for `stale_s` seconds (detector down or
 link lost), the robot stops and the frame counters are not advanced.
@@ -38,6 +43,8 @@ from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool
+
+from final.mission_gate import SEEK, MissionGate
 
 
 class DetectionServer:
@@ -103,10 +110,14 @@ class FireSeek(Node):
         self.backup_speed = float(p('backup_speed', 0.05))
         self.spray_wait_s = float(p('spray_wait_s', 3.0))
         self.stale_s = float(p('stale_s', 1.0))
+        self.search_timeout_s = float(p('search_timeout_s', 60.0))  # 0 = search forever
         host = p('listen_host', '127.0.0.1')
         port = int(p('listen_port', 8000))
 
-        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        gated = bool(p('mission_gated', False))
+        self.gate = MissionGate(self, [SEEK], enabled=gated, on_change=self.on_mode_change)
+        self.cmd_pub = self.gate.publisher(Twist, '/cmd_vel', 10)
+        self.done_pub = self.create_publisher(Bool, '/fire_seek/done', 10)
         self.water_pub = self.create_publisher(Bool, '/water', 10)
         self.create_subscription(Odometry, '/odom', self.odom_callback, 10)
 
@@ -115,6 +126,7 @@ class FireSeek(Node):
 
         self.state = self.SEARCH
         self.state_since = time.monotonic()
+        self.search_elapsed = 0.0
         self.fires_done = 0
         self.lost_count = 0
         self.last_frame_at = None
@@ -167,6 +179,8 @@ class FireSeek(Node):
     def set_state(self, state, reason=''):
         self.state = state
         self.state_since = time.monotonic()
+        if state == self.SEARCH:
+            self.search_elapsed = 0.0  # seconds actually spent spinning in this search
         self.get_logger().info('-> %s%s' % (state, (' (%s)' % reason) if reason else ''))
         if state == self.SPRAY:
             self.stop()
@@ -177,26 +191,52 @@ class FireSeek(Node):
             if self.backup_start_xy is None:
                 self.get_logger().warn('No fresh /odom; backing up by time instead of distance')
 
+    def reset_mission(self):
+        self.fires_done = 0
+        self.lost_count = 0
+        self.error, self.target_visible = None, False
+        self.set_state(self.SEARCH, 'gained control of /cmd_vel; fire 0/%d' % self.max_fires)
+
+    def on_mode_change(self, old_mode, new_mode, was_active, is_active):
+        if is_active and not was_active:
+            self.reset_mission()
+
     def odom_fresh(self):
         return self.odom_xy is not None and time.monotonic() - self.odom_at < 0.5
 
     def step(self):
+        active = self.gate.active
         while True:
             try:
                 payload = self.frames.get_nowait()
             except queue.Empty:
                 break
-            if self.state in (self.SEARCH, self.APPROACH):
+            if not active:
+                self.last_frame_at = payload['_received']  # keep link status, ignore content
+            elif self.state in (self.SEARCH, self.APPROACH):
                 self.handle_frame(payload)
             else:
                 self.last_frame_at = payload['_received']
 
+        if not active:
+            return  # dstar_nav (or nobody) owns /cmd_vel right now
         now = time.monotonic()
         cmd = Twist()
         detector_ok = self.last_frame_at is not None and now - self.last_frame_at < self.stale_s
 
-        if self.state == self.SEARCH:
+        if (self.state == self.SEARCH and self.search_timeout_s > 0
+                and self.search_elapsed > self.search_timeout_s):
+            # Never found a fire: count this one as handled so the mission moves on.
+            self.get_logger().warn('No fire found within %.0f s of searching; giving up' % self.search_timeout_s)
+            self.fires_done += 1
+            if self.fires_done >= self.max_fires:
+                self.set_state(self.DONE, 'search timed out, %d fires handled' % self.fires_done)
+                self.done_pub.publish(Bool(data=True))
+            else:
+                self.set_state(self.SEARCH, 'search timed out; fire %d/%d' % (self.fires_done, self.max_fires))
+        elif self.state == self.SEARCH:
             if detector_ok:
+                self.search_elapsed += 0.05  # control period; paused while the detector is down
                 cmd.angular.z = self.search_direction * self.search_speed
             else:
                 self.waiting_notice()
@@ -227,6 +267,7 @@ class FireSeek(Node):
                 self.fires_done += 1
                 if self.fires_done >= self.max_fires:
                     self.set_state(self.DONE, '%d fires handled' % self.fires_done)
+                    self.done_pub.publish(Bool(data=True))
                 else:
                     self.error, self.target_visible, self.lost_count = None, False, 0
                     self.set_state(self.SEARCH, 'fire %d/%d done' % (self.fires_done, self.max_fires))

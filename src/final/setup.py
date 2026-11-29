@@ -1,3 +1,5 @@
+from glob import glob
+
 from setuptools import find_packages, setup
 
 package_name = 'final'
@@ -10,6 +12,8 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
+        ('share/' + package_name, ['alarm_template.npz']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -29,7 +33,8 @@ setup(
             'dstar_nav = final.dstar_navigation_kindanotatgoal:main',
             'dstar_monitor = final.dstar_cartographer:main',
             'water_pump_node = final.water_pump_node:main',
-            'fire_seek = final.fire_seek_node:main'
+            'fire_seek = final.fire_seek_node:main',
+            'mission_manager = final.mission_manager_node:main'
         ],
     },
 )
