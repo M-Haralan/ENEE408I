@@ -3,12 +3,16 @@
 `alarm_heard` when the alarm in the template is recognised.
 
     source <your ROS / turtlebot3_ws setup>.bash
-    python3 alarm_node.py --ros-args -p template:=alarm_template.npz -p device_name:="USB Composite"
+    python3 alarm_node.py --ros-args -p template:=alarm_template.npz
+    python3 alarm_node.py --ros-args -p template:=alarm_template.npz -p device_name:="C270"
 
 Parameters
     template                (string, required) .npz from build_template.py
-    device_name             (string) pick the first input device whose name contains this
-                            (more reliable than the index, which can change between boots)
+    device_name             (string, "USB Composite,C270") comma-separated microphone names in
+                            priority order: the first input device whose name contains one of them
+                            and opens at the template's rate is used. Default: the dedicated USB
+                            mic, falling back to the C270 webcam's mic. Names are more reliable
+                            than the index, which can change between boots. Empty = use `device`.
     device                  (int, default -1) input device index; used if device_name is empty,
                             -1 = system default
     sim_thr / margin_db / window_s   (float, 0 = use the template's value)
@@ -37,7 +41,7 @@ class AlarmNode(Node):
     def __init__(self):
         super().__init__("alarm_detector")
         self.declare_parameter("template", "")
-        self.declare_parameter("device_name", "")
+        self.declare_parameter("device_name", "USB Composite,C270")
         self.declare_parameter("device", -1)
         self.declare_parameter("sim_thr", 0.0)
         self.declare_parameter("margin_db", 0.0)
@@ -76,30 +80,48 @@ class AlarmNode(Node):
                self.det.warmup_s))
 
     # ---- audio
-    def _find_device(self, name, index):
-        if name:
-            for i, d in enumerate(sd.query_devices()):
-                if d["max_input_channels"] > 0 and name.lower() in d["name"].lower():
-                    return i
-            raise RuntimeError("No input device with %r in its name; run: python3 -m sounddevice" % name)
-        return None if index < 0 else index
+    def _candidates(self, names, index):
+        """Input devices to try, best first, as (device, rank of the name it matched)."""
+        names = [n.strip() for n in names.split(",") if n.strip()]
+        if not names:
+            return [(None if index < 0 else index, 0)]
+        inputs = [(i, d["name"]) for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0]
+        found = []
+        for rank, n in enumerate(names):
+            match = next((i for i, dn in inputs if n.lower() in dn.lower()), None)
+            if match is None:
+                self.get_logger().warn("Microphone %r not available (unplugged or in use by another program)" % n)
+            elif match not in [dev for dev, _ in found]:
+                found.append((match, rank))
+        if not found:
+            raise RuntimeError("None of the microphones %s found; inputs: %s (run: python3 -m sounddevice)"
+                               % (names, [dn for _, dn in inputs]))
+        return found
 
     def _open_stream(self, sr, name, index):
-        dev = self._find_device(name, index)
-
         def callback(indata, frames, time_info, status):
             if status.input_overflow:
                 self.n_overflow += 1
             self.q.put(indata[:, 0].copy())
 
-        try:
-            s = sd.InputStream(samplerate=sr, channels=1, dtype="int16", device=dev,
-                               blocksize=self.det.f.hop, callback=callback)
-            s.start()
-        except sd.PortAudioError as e:
-            raise RuntimeError("Could not open the microphone at %d Hz (device %r): %s" % (sr, dev, e))
-        self.get_logger().info("Microphone: %s" % sd.query_devices(dev, "input")["name"])
-        return s
+        errors = []
+        candidates = self._candidates(name, index)
+        for dev, rank in candidates:
+            try:
+                s = sd.InputStream(samplerate=sr, channels=1, dtype="int16", device=dev,
+                                   blocksize=self.det.f.hop, callback=callback)
+                s.start()
+            except sd.PortAudioError as e:
+                errors.append("device %r: %s" % (dev, e))
+                self.get_logger().warn("Could not open microphone %r at %d Hz: %s" % (dev, sr, e))
+                continue
+            mic = sd.query_devices(dev, "input")["name"]
+            if rank == 0:
+                self.get_logger().info("Microphone: %s" % mic)
+            else:
+                self.get_logger().warn("Microphone: %s (FALLBACK; preferred mic unavailable)" % mic)
+            return s
+        raise RuntimeError("Could not open any microphone at %d Hz: %s" % (sr, "; ".join(errors)))
 
     # ---- processing
     def publish_bool(self, value):
