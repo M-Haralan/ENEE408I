@@ -22,7 +22,34 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+
+# fire_seek tunables, exposed as launch arguments of the same name:
+#   (name, default, type, description). See fire_seek_node.py for the behaviour.
+FIRE_SEEK_PARAMS = [
+    ('lock_conf', '0.60', float, 'confidence needed to lock onto a fire'),
+    ('track_conf', '0.40', float, 'confidence that keeps a lock / pauses the search'),
+    ('lost_frames', '60', int, 'frames without the fire before giving up the approach'),
+    ('close_width_frac', '0.30', float, 'box width / image width that counts as close enough'),
+    ('close_frames', '3', int, 'consecutive close frames needed before spraying'),
+    ('hint_pause_frames', '10', int, 'frames to hold the spin for a weak detection'),
+    ('hint_cooldown_frames', '20', int, 'frames to ignore weak detections after a pause'),
+    ('search_speed', '0.4', float, 'rad/s while spinning to search'),
+    ('search_direction', '1.0', float, '+1 counter-clockwise, -1 clockwise'),
+    ('forward_speed', '0.06', float, 'm/s while approaching'),
+    ('max_angular', '0.6', float, 'rad/s steering limit while approaching'),
+    ('kp_angular', '1.2', float, 'steering gain (rad/s per unit of horizontal error)'),
+    ('slow_error', '0.5', float, 'horizontal error at which forward speed drops to 0'),
+    ('backup_m', '0.10', float, 'm to reverse after spraying'),
+    ('backup_speed', '0.05', float, 'm/s while reversing'),
+    ('spray_wait_s', '3.0', float, 's to wait for the pump before backing up'),
+    ('stale_s', '1.0', float, 's without detections before stopping'),
+    ('search_timeout', '60.0', float, 's of searching without a fire before moving on (0 = never)'),
+    ('listen_port', '8000', int, 'HTTP port fire_detector.py posts to'),
+]
+# launch argument name -> node parameter name, where they differ
+FIRE_SEEK_RENAMED = {'search_timeout': 'search_timeout_s'}
 
 
 def generate_launch_description():
@@ -36,12 +63,15 @@ def generate_launch_description():
         DeclareLaunchArgument('alarm_template', default_value=os.path.join(share, 'alarm_template.npz')),
         DeclareLaunchArgument('mic_name', default_value='C270', description='part of the microphone name'),
         DeclareLaunchArgument('pump_pin', default_value='7', description='BOARD pin of the pump MOSFET'),
-        DeclareLaunchArgument('forward_speed', default_value='0.06'),
         DeclareLaunchArgument('navigate_timeout', default_value='180.0',
                               description='s; give up reaching a fire and move on (0 = never)'),
-        DeclareLaunchArgument('search_timeout', default_value='60.0',
-                              description='s of spinning without seeing fire before moving on (0 = never)'),
-    ]
+    ] + [DeclareLaunchArgument(name, default_value=default, description='fire_seek: ' + desc)
+         for name, default, _, desc in FIRE_SEEK_PARAMS]
+    # Launch arguments are strings; give each parameter its real type so e.g.
+    # close_width_frac:=1 doesn't fail Humble's parameter type check.
+    typed = lambda name, t: ParameterValue(arg(name), value_type=t)
+    fire_seek_params = {FIRE_SEEK_RENAMED.get(name, name): typed(name, t)
+                        for name, _, t, _ in FIRE_SEEK_PARAMS}
 
     bringup = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(PathJoinSubstitution(
@@ -50,17 +80,16 @@ def generate_launch_description():
 
     nodes = [
         Node(package='final', executable='mission_manager', name='mission_manager', output='screen',
-             parameters=[{'fires_to_visit': arg('fires'), 'return_home': arg('return_home'),
+             parameters=[{'fires_to_visit': typed('fires', int),
+                          'return_home': typed('return_home', bool),
                           'report_topic': arg('report_topic'),
-                          'navigate_timeout_s': arg('navigate_timeout')}]),
+                          'navigate_timeout_s': typed('navigate_timeout', float)}]),
         Node(package='final', executable='alarm_node', name='alarm_detector', output='screen',
              parameters=[{'template': arg('alarm_template'), 'device_name': arg('mic_name')}]),
         Node(package='final', executable='water_pump_node', name='water_pump', output='screen',
-             parameters=[{'pin': arg('pump_pin')}]),
+             parameters=[{'pin': typed('pump_pin', int)}]),
         Node(package='final', executable='fire_seek', name='fire_seek', output='screen',
              # One fire per SEEK phase; mission_manager counts the fires.
-             parameters=[{'mission_gated': True, 'max_fires': 1,
-                          'forward_speed': arg('forward_speed'),
-                          'search_timeout_s': arg('search_timeout')}]),
+             parameters=[{'mission_gated': True, 'max_fires': 1, **fire_seek_params}]),
     ]
     return LaunchDescription(args + [bringup] + nodes)
