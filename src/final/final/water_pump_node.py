@@ -14,7 +14,7 @@ Parameters:
   on_duration  seconds to run after a True (default 2.0)
 
 Run:
-  python3 water_pump_node.py --ros-args -p pin:=12
+  python3 water_pump_node.py --ros-args -p pin:=7
 Test:
   ros2 topic pub --once /water std_msgs/msg/Bool "{data: true}"
   ros2 topic pub --once /water std_msgs/msg/Bool "{data: false}"
