@@ -38,9 +38,16 @@ class DStarNavigation(Node):
     FRONTIER_TOLERANCE = 0.16
     MAX_LINEAR = 0.11
     MAX_ANGULAR = 0.35
-    GOAL_STANDOFF_M = 0.05 
-    GOAL_STANDOFF_TOLERANCE_M = 0.04
-    GOAL_APPROACH_MARGIN_M = 0.20
+    GOAL_STANDOFF_M = 0.05      # closest an approach point may be to the goal
+    # Arrival radius: within this distance of the goal, with a clear line of sight,
+    # the goal counts as reached (/dstar/goal_reached). Approach points are chosen
+    # inside it. It must be larger than what clearance inflation (CLEARANCE_M) and
+    # the LiDAR front stop (FRONT_STOP_M) allow next to an object at the goal, or a
+    # goal on/near an object (e.g. the fire) can never be reached.
+    GOAL_TOLERANCE_M = 0.40
+    # Cells this close to the goal are ignored by the line-of-sight check: the goal
+    # point may sit on the object itself, which is mapped as occupied.
+    GOAL_OBJECT_RADIUS_M = 0.15
 
     def __init__(self):
         super().__init__('dstar_navigation')
@@ -49,6 +56,7 @@ class DStarNavigation(Node):
         self.MAX_ANGULAR = self.declare_parameter('max_angular', self.MAX_ANGULAR).value
         self.FRONT_STOP_M = self.declare_parameter('front_stop_m', self.FRONT_STOP_M).value
         self.CLEARANCE_M = self.declare_parameter('clearance_m', self.CLEARANCE_M).value
+        self.GOAL_TOLERANCE_M = float(self.declare_parameter('goal_tolerance_m', self.GOAL_TOLERANCE_M).value)
         self.base_frame = self.declare_parameter('base_frame', 'base_link').value
         self.map_frame = self.declare_parameter('map_frame', 'map').value
         # Cartographer publishes /map as transient-local; match it.
@@ -109,7 +117,7 @@ class DStarNavigation(Node):
         print('RViz: 2D Goal Pose. /goal_pose and /move_base_simple/goal supported.')
         print('Only this node should publish /cmd_vel. No automatic 360-degree scan.')
         print('Goal-directed exploration: prefer visible progress, then safe detours around walls.')
-        print(f'Goal standoff: {self.GOAL_STANDOFF_M:.2f} meters from selected goal.')
+        print(f'Goal reached within {self.GOAL_TOLERANCE_M:.2f} m of the goal (with line of sight).')
 
     def cancel_callback(self, msg):
         if msg.data and self.goal_xy is not None:
@@ -235,11 +243,17 @@ class DStarNavigation(Node):
     def inside(cell, width, height):
         return 0 <= cell[0] < width and 0 <= cell[1] < height
 
+    @staticmethod
+    def raw_grid(msg):
+        """-1 unknown, 1 occupied, 0 free (no inflation; cheap)."""
+        w, h = msg.info.width, msg.info.height
+        return [[-1 if msg.data[y*w+x] == -1 else
+                 (1 if msg.data[y*w+x] >= 50 else 0)
+                 for x in range(w)] for y in range(h)]
+
     def make_grids(self, msg):
         w, h = msg.info.width, msg.info.height
-        raw = [[-1 if msg.data[y*w+x] == -1 else
-                (1 if msg.data[y*w+x] >= 50 else 0)
-                for x in range(w)] for y in range(h)]
+        raw = self.raw_grid(msg)
         safe = [[0]*w for _ in range(h)]
         # Do not treat every unknown cell as a confirmed wall. The original
         # implementation inflated both by 20 cm, so the robot's own position
@@ -391,26 +405,30 @@ class DStarNavigation(Node):
         self.notice('Retrying original goal with the latest Cartographer map.')
 
     def goal_visible(self, xy, raw, msg):
-        """Require mapped free space along the entire line to the goal."""
+        """Mapped free space along the line to the goal, except the last
+        GOAL_OBJECT_RADIUS_M (the goal may be on an object, e.g. the fire)."""
         start = self.cell_of(xy, msg)
         goal = self.cell_of(self.goal_xy, msg)
         w, h = msg.info.width, msg.info.height
-        if not self.inside(start, w, h) or not self.inside(goal, w, h):
+        if not self.inside(start, w, h):
             return False
+        skip = self.GOAL_OBJECT_RADIUS_M / msg.info.resolution  # in cells
         steps = max(1, 3 * max(abs(start[0] - goal[0]), abs(start[1] - goal[1])))
         for i in range(steps + 1):
             fraction = i / steps
             cx = round(start[0] + (goal[0] - start[0]) * fraction)
             cy = round(start[1] + (goal[1] - start[1]) * fraction)
-            if raw[cy][cx] != 0:
+            if math.hypot(cx - goal[0], cy - goal[1]) <= skip:
+                break  # reached the object around the goal
+            if not self.inside((cx, cy), w, h) or raw[cy][cx] != 0:
                 return False
         return True
 
     def choose_standoff(self, reachable, raw, msg, pose):
-        """Select a reachable six-inch approach with an unobstructed view."""
+        """Select a reachable approach point inside the arrival radius, with a clear view."""
         resolution = msg.info.resolution
         minimum = self.GOAL_STANDOFF_M
-        maximum = minimum + self.GOAL_APPROACH_MARGIN_M
+        maximum = max(minimum + resolution, self.GOAL_TOLERANCE_M)
         candidates = []
         for cell, steps in reachable.items():
             xy = self.world_of(cell, msg)
@@ -420,7 +438,7 @@ class DStarNavigation(Node):
             if not self.goal_visible(xy, raw, msg):
                 continue
             # Prefer an approach near the requested standoff, then a short safe route.
-            score = abs(radius - (minimum + 0.08)) * 4.0 + steps * resolution
+            score = radius * 4.0 + steps * resolution  # as close as reachable, short route
             candidates.append((score, cell))
         return min(candidates, key=lambda item: item[0])[1] if candidates else None
 
@@ -513,17 +531,22 @@ class DStarNavigation(Node):
         simplified = self.simplify(cells, safe, msg.info.resolution)
         # Execute only a short prefix of the new route. The next planning
         # cycle uses the current pose and latest occupancy grid.
-        limited = [simplified[0]]
+        # Follow the route for at most SEGMENT_METERS. A stretch that would overshoot
+        # is cut at the limit, not dropped: dropping it could leave only a waypoint
+        # within WAYPOINT_TOLERANCE of the robot, which is "reached" at once and
+        # replanned forever without moving. (Every straight stretch between
+        # simplified cells is line_clear, so any point along it is safe.)
+        self.waypoints = []
         traveled = 0.0
         for a, b in zip(simplified, simplified[1:]):
-            segment = math.dist(self.world_of(a, msg), self.world_of(b, msg))
-            if traveled + segment > self.SEGMENT_METERS and len(limited) > 1:
+            wa, wb = self.world_of(a, msg), self.world_of(b, msg)
+            segment = math.dist(wa, wb)
+            if traveled + segment > self.SEGMENT_METERS:
+                f = (self.SEGMENT_METERS - traveled) / segment
+                self.waypoints.append((wa[0] + (wb[0] - wa[0]) * f, wa[1] + (wb[1] - wa[1]) * f))
                 break
-            limited.append(b)
+            self.waypoints.append(wb)
             traveled += segment
-            if traveled >= self.SEGMENT_METERS:
-                break
-        self.waypoints = [self.world_of(c, msg) for c in limited[1:]]
         if actual_start != start:
             self.waypoints.insert(0, self.world_of(start, msg))
         self.path_index = 0
@@ -560,11 +583,15 @@ class DStarNavigation(Node):
         x, y, yaw = pose
         distance_to_goal = math.dist((x, y), self.goal_xy)
         if now - self.last_status_at >= 5.0:
-            print(f'Distance to goal: {distance_to_goal:.2f} m | Target standoff: {self.GOAL_STANDOFF_M:.2f} m | Mode: {self.mode}', flush=True)
+            print(f'Distance to goal: {distance_to_goal:.2f} m | Arrival radius: {self.GOAL_TOLERANCE_M:.2f} m | Mode: {self.mode}', flush=True)
             self.last_status_at = now
         # Never declare success behind a wall or in unmapped space.
-        if distance_to_goal <= self.GOAL_STANDOFF_M + self.GOAL_STANDOFF_TOLERANCE_M:
-            raw, _ = self.make_grids(self.map_msg)
+        # Arrived: inside the arrival radius, or at the approach point chosen inside
+        # it (which can leave the robot up to WAYPOINT_TOLERANCE further out).
+        at_approach = (self.mode == 'GOAL' and self.target_xy is not None
+                       and math.dist((x, y), self.target_xy) <= self.WAYPOINT_TOLERANCE)
+        if distance_to_goal <= self.GOAL_TOLERANCE_M or at_approach:
+            raw = self.raw_grid(self.map_msg)
             if self.goal_visible((x, y), raw, self.map_msg):
                 self.stop()
                 print(f'Safe approach reached: {distance_to_goal:.2f} m from goal with clear line of sight. Robot stopped.', flush=True)

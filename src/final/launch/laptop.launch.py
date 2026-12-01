@@ -17,6 +17,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -29,9 +30,13 @@ def generate_launch_description():
         DeclareLaunchArgument('use_rviz', default_value='true'),
         DeclareLaunchArgument('monitor', default_value='false', description='also run dstar_monitor'),
         DeclareLaunchArgument('max_linear', default_value='0.08'),
+        DeclareLaunchArgument('goal_tolerance', default_value='0.40',
+                              description='m; within this of the goal (with line of sight) counts as arrived'),
         cartographer,
         Node(package='final', executable='dstar_nav', name='dstar_navigation', output='screen',
-             parameters=[{'mission_gated': True, 'max_linear': arg('max_linear'),
+             parameters=[{'mission_gated': True,
+                          'max_linear': ParameterValue(arg('max_linear'), value_type=float),
+                          'goal_tolerance_m': ParameterValue(arg('goal_tolerance'), value_type=float),
                           'use_sim_time': False}]),
         Node(package='final', executable='dstar_monitor', name='dstar_cartographer', output='screen',
              condition=IfCondition(arg('monitor'))),
