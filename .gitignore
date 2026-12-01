@@ -5,3 +5,16 @@ log*
 *.png
 .vscode*
 *__pycache__*
+src/final/alarm_takes_usb-composite-device_20261130-2238/alarm_01_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2238/alarm_02_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2238/alarm_03_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2238/alarm_04_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2238/alarm_05_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2238/alarm_template.npz
+src/final/alarm_takes_usb-composite-device_20261130-2258/alarm_01_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2258/alarm_02_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2258/alarm_03_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2258/alarm_04_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2258/alarm_05_raw.wav
+src/final/alarm_takes_usb-composite-device_20261130-2258/alarm_template.npz
+src/final/alarm_template.npz.bak-20261130-230341
