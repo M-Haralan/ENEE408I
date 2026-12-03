@@ -28,6 +28,11 @@ Mission gating: with mission_gated:=true (set by jetson.launch.py) the node only
 while mission_manager is in SEEK mode, restarts from SEARCH (fire count 0) each time it
 gains control, and publishes True on /fire_seek/done when it reaches DONE.
 
+While another node drives (mission mode is not SEEK), frames are still watched: True is
+published on /fire_seek/fire_in_view (std_msgs/Bool, every frame) once a fire box with
+conf >= lock_conf and width >= in_view_width_frac has been seen in `lock_frames`
+consecutive frames, else False. mission_manager uses it to end NAVIGATE early.
+
 Safety: if no detection message arrives for `stale_s` seconds (detector down or
 link lost), the robot stops and the frame counters are not advanced.
 
@@ -114,6 +119,7 @@ class FireSeek(Node):
         self.lost_frames = int(p('lost_frames', 60))
         self.close_width_frac = float(p('close_width_frac', 0.30))
         self.close_frames = int(p('close_frames', 3))
+        self.in_view_width_frac = float(p('in_view_width_frac', 0.10))  # /fire_seek/fire_in_view
         self.verify_frames = int(p('verify_frames', 30))
         self.verify_hits = int(p('verify_hits', 5))
         self.max_sprays = int(p('max_sprays', 3))         # per fire, before counting it anyway
@@ -137,6 +143,8 @@ class FireSeek(Node):
         self.cmd_pub = self.gate.publisher(Twist, '/cmd_vel', 10)
         self.done_pub = self.create_publisher(Bool, '/fire_seek/done', 10)
         self.water_pub = self.create_publisher(Bool, '/water', 10)
+        self.in_view_pub = self.create_publisher(Bool, '/fire_seek/fire_in_view', 10)
+        self.in_view_count = 0  # consecutive watched frames with a strong, wide-enough fire
         self.create_subscription(Odometry, '/odom', self.odom_callback, 10)
 
         self.frames = queue.Queue(maxsize=60)
@@ -254,6 +262,14 @@ class FireSeek(Node):
             self.set_state(self.SEARCH, 'lost fire for %d frames before getting close (peak width %.0f%%)'
                            % (self.lost_count, 100 * self.peak_width))
 
+    def watch_frame(self, payload):
+        """While not driving: report on /fire_seek/fire_in_view whether a fire is in view."""
+        width = float(payload.get('width', 640)) or 640.0
+        seen = any((d['box'][2] - d['box'][0]) / width >= self.in_view_width_frac
+                   for d in self.fires(payload, self.lock_conf))
+        self.in_view_count = self.in_view_count + 1 if seen else 0
+        self.in_view_pub.publish(Bool(data=self.in_view_count >= self.lock_frames))
+
     # ------------------------------------------------------------------ state machine
     def set_state(self, state, reason=''):
         self.state = state
@@ -295,6 +311,7 @@ class FireSeek(Node):
         self.set_state(self.SEARCH, 'gained control of /cmd_vel; fire 0/%d' % self.max_fires)
 
     def on_mode_change(self, old_mode, new_mode, was_active, is_active):
+        self.in_view_count = 0
         if is_active and not was_active:
             self.reset_mission()
 
@@ -309,7 +326,8 @@ class FireSeek(Node):
             except queue.Empty:
                 break
             if not active:
-                self.last_frame_at = payload['_received']  # keep link status, ignore content
+                self.last_frame_at = payload['_received']  # keep link status
+                self.watch_frame(payload)
             elif self.state in (self.SEARCH, self.APPROACH, self.VERIFY):
                 self.handle_frame(payload)
             else:

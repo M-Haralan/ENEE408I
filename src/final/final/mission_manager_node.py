@@ -9,7 +9,10 @@ Sequence (mode published on /mission/mode, std_msgs/String, transient-local):
             on /goal_pose (waits here, stopped, until that tower has reported). dstar_nav
             drives. True on /dstar/goal_reached -> SEEK. If the tower never reports, or
             its fire is not reached, within `navigate_timeout_s`, the tower is skipped
-            and treated like a finished seek.
+            and treated like a finished seek. Early arrival: if the robot is within
+            `seek_radius_m` of the goal and fire_seek reports True on
+            /fire_seek/fire_in_view (fire seen, wide enough, several frames), dstar_nav
+            is cancelled and SEEK starts right away, so it stops short of the candles.
   SEEK      fire_seek drives (spin, centre, approach, /water, back up).
             True on /fire_seek/done -> NAVIGATE for the next tower, or RETURN after
             the last tower.
@@ -31,6 +34,8 @@ Parameters
   towers          (str, 'tower1,tower2')  tower ids, comma-separated, in visiting order
   navigate_timeout_s (float, 180.0)  per tower: give up waiting for its report / reaching
                   its fire after this long (0 = never)
+  seek_radius_m   (float, 0.3)  NAVIGATE ends early within this distance of the goal if
+                  the fire is in view (0 = disabled)
   return_home     (bool, true)  RETURN after the last fire (false: straight to DONE)
   home_x, home_y  (float, nan)  start pose override; default = robot pose from TF at startup
   map_frame, base_frame ('map', 'base_link')
@@ -58,6 +63,7 @@ class MissionManager(Node):
             raise ValueError('parameter towers is empty')
         self.fires_to_visit = len(self.towers)
         self.navigate_timeout_s = float(p('navigate_timeout_s', 180.0))
+        self.seek_radius_m = float(p('seek_radius_m', 0.3))
         self.return_home = bool(p('return_home', True))
         hx, hy = float(p('home_x', math.nan)), float(p('home_y', math.nan))
         self.map_frame = p('map_frame', 'map')
@@ -72,6 +78,7 @@ class MissionManager(Node):
                                      lambda msg, tower=tower: self.report_callback(tower, msg), 10)
         self.create_subscription(Bool, '/dstar/goal_reached', self.reached_callback, 10)
         self.create_subscription(Bool, '/fire_seek/done', self.done_callback, 10)
+        self.create_subscription(Bool, '/fire_seek/fire_in_view', self.in_view_callback, 10)
         self.create_subscription(String, '/mission/set_mode', self.set_mode_callback, 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -161,6 +168,23 @@ class MissionManager(Node):
                           % (self.current_tower(), self.visits_done + 1, self.fires_to_visit))
         elif self.mode == RETURN:
             self.set_mode(DONE, 'back at the start')
+
+    def in_view_callback(self, msg):
+        """Fire in view near the goal: stop dstar_nav short of it and start seeking."""
+        if not msg.data or self.mode != NAVIGATE or self.goal is None or self.seek_radius_m <= 0:
+            return
+        xy = self.robot_xy()
+        if xy is None:
+            return
+        dist = math.dist(xy, self.goal)
+        if dist > self.seek_radius_m:
+            self.get_logger().info('Fire in view, but %.2f m from the goal (> %.2f m); still navigating'
+                                   % (dist, self.seek_radius_m), throttle_duration_sec=5.0)
+            return
+        self.cancel_pub.publish(Bool(data=True))
+        self.hold_goals_until = self.get_clock().now() + Duration(seconds=1.0)
+        self.set_mode(SEEK, 'fire in view %.2f m from %s goal (%d/%d)'
+                      % (dist, self.current_tower(), self.visits_done + 1, self.fires_to_visit))
 
     def done_callback(self, msg):
         if msg.data and self.mode == SEEK:

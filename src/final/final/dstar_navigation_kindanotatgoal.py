@@ -24,7 +24,7 @@ from final.dstar_cartographer import DStarLite, find_frontiers, render_active_pa
 
 class DStarNavigation(Node):
     # Robot center clearance on the occupancy grid; tune for your robot/world.
-    CLEARANCE_M = 0.20  # Confirmed occupied cells: keep full robot clearance.
+    CLEARANCE_M = 0.30  # Confirmed occupied cells: keep full robot clearance.
     UNKNOWN_CLEARANCE_M = 0.00  # Unknown cells are blocked, but not inflated into known free space.
     START_BLOCKED_RETRY_SECONDS = 2.0
     FRONT_STOP_M = 0.31
@@ -36,7 +36,7 @@ class DStarNavigation(Node):
     PROGRESS_METERS = 0.07
     WAYPOINT_TOLERANCE = 0.11
     FRONTIER_TOLERANCE = 0.16
-    MAX_LINEAR = 0.11
+    MAX_LINEAR = 0.22
     MAX_ANGULAR = 0.35
     GOAL_STANDOFF_M = 0.05      # closest an approach point may be to the goal
     # Arrival. If the goal point itself is reachable, the robot drives to it and the
