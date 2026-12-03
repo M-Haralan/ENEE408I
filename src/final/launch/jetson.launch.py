@@ -37,7 +37,7 @@ FIRE_SEEK_PARAMS = [
     ('verify_frames', '30', int, 'frames to watch after backing up'),
     ('verify_hits', '5', int, 'of those, frames showing fire that mean it is still burning'),
     ('max_sprays', '3', int, 'sprays on one fire before counting it anyway'),
-    ('search_speed', '0.4', float, 'rad/s while spinning to search'),
+    ('search_speed', '0.1', float, 'rad/s while spinning to search'),
     ('search_direction', '1.0', float, '+1 counter-clockwise, -1 clockwise'),
     ('forward_speed', '0.06', float, 'm/s while approaching'),
     ('max_angular', '0.6', float, 'rad/s steering limit while approaching'),
