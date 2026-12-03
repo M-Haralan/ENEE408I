@@ -5,33 +5,32 @@ Sequence (mode published on /mission/mode, std_msgs/String, transient-local):
 
   IDLE      nobody drives; the start pose (map frame) is recorded from TF.
             Waits for True on `alarm_heard`.
-  NAVIGATE  takes the oldest pending fire report and sends it to dstar_nav on /goal_pose
-            (waits here, stopped, until a report exists). dstar_nav drives.
-            True on /dstar/goal_reached -> SEEK. If the fire is not reached within
-            `navigate_timeout_s`, it is given up and treated like a finished seek.
+  NAVIGATE  sends the latest fire report of the NEXT TOWER in `towers` order to dstar_nav
+            on /goal_pose (waits here, stopped, until that tower has reported). dstar_nav
+            drives. True on /dstar/goal_reached -> SEEK. If the tower never reports, or
+            its fire is not reached, within `navigate_timeout_s`, the tower is skipped
+            and treated like a finished seek.
   SEEK      fire_seek drives (spin, centre, approach, /water, back up).
-            True on /fire_seek/done -> NAVIGATE for the next fire, or RETURN after
-            `fires_to_visit` (default 2) fires.
+            True on /fire_seek/done -> NAVIGATE for the next tower, or RETURN after
+            the last tower.
   RETURN    sends the recorded start pose to dstar_nav; dstar_nav drives.
             True on /dstar/goal_reached -> DONE.
   DONE      nobody drives.
 
-Fire reports: geometry_msgs/PoseStamped (frame `map`) on `report_topic` (default
-/fire_reports). Only this node listens there, so a report never redirects the robot
-in the middle of a seek; it is queued and used the next time a goal is needed. Reports
-within `dedupe_radius` of a fire already visited or already queued are ignored, so a
-watchtower may keep re-publishing the same fire. Until the watchtowers exist:
-  ros2 topic pub --once /fire_reports geometry_msgs/msg/PoseStamped \
+Fire reports: geometry_msgs/PoseStamped (frame `map`) on /<tower_id>/fire_reports, one
+topic per tower (fire_tower_node publishes there). Only this node listens, so a report
+never redirects the robot in the middle of a seek. Each tower's latest report is kept
+(towers keep refining their estimate) and used when that tower's turn comes. By hand:
+  ros2 topic pub --once /tower1/fire_reports geometry_msgs/msg/PoseStamped \
     "{header: {frame_id: map}, pose: {position: {x: 1.5, y: -0.4}}}"
 
 Manual override / testing (any mode, any time):
   ros2 topic pub --once /mission/set_mode std_msgs/msg/String "{data: SEEK}"
 
 Parameters
-  fires_to_visit  (int, 2)
-  navigate_timeout_s (float, 180.0)  give up on reaching a fire after this long (0 = never)
-  report_topic    (str, '/fire_reports')
-  dedupe_radius   (float, 0.5)  m
+  towers          (str, 'tower1,tower2')  tower ids, comma-separated, in visiting order
+  navigate_timeout_s (float, 180.0)  per tower: give up waiting for its report / reaching
+                  its fire after this long (0 = never)
   return_home     (bool, true)  RETURN after the last fire (false: straight to DONE)
   home_x, home_y  (float, nan)  start pose override; default = robot pose from TF at startup
   map_frame, base_frame ('map', 'base_link')
@@ -54,10 +53,11 @@ class MissionManager(Node):
     def __init__(self):
         super().__init__('mission_manager')
         p = lambda name, default: self.declare_parameter(name, default).value
-        self.fires_to_visit = int(p('fires_to_visit', 2))
+        self.towers = [t.strip().strip('/') for t in str(p('towers', 'tower1,tower2')).split(',') if t.strip()]
+        if not self.towers:
+            raise ValueError('parameter towers is empty')
+        self.fires_to_visit = len(self.towers)
         self.navigate_timeout_s = float(p('navigate_timeout_s', 180.0))
-        report_topic = p('report_topic', '/fire_reports')
-        self.dedupe_radius = float(p('dedupe_radius', 0.5))
         self.return_home = bool(p('return_home', True))
         hx, hy = float(p('home_x', math.nan)), float(p('home_y', math.nan))
         self.map_frame = p('map_frame', 'map')
@@ -67,7 +67,9 @@ class MissionManager(Node):
         self.goal_pub = self.create_publisher(PoseStamped, '/goal_pose', 10)
         self.cancel_pub = self.create_publisher(Bool, '/dstar/cancel', 10)
         self.create_subscription(Bool, 'alarm_heard', self.alarm_callback, 10)
-        self.create_subscription(PoseStamped, report_topic, self.report_callback, 10)
+        for tower in self.towers:
+            self.create_subscription(PoseStamped, '/%s/fire_reports' % tower,
+                                     lambda msg, tower=tower: self.report_callback(tower, msg), 10)
         self.create_subscription(Bool, '/dstar/goal_reached', self.reached_callback, 10)
         self.create_subscription(Bool, '/fire_seek/done', self.done_callback, 10)
         self.create_subscription(String, '/mission/set_mode', self.set_mode_callback, 10)
@@ -75,17 +77,16 @@ class MissionManager(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
         self.home = None if math.isnan(hx) or math.isnan(hy) else (hx, hy)
-        self.pending = []        # queued fire reports, (x, y), oldest first
-        self.visited = []        # fires already sent as goals
-        self.visits_done = 0
+        self.reports = {}        # tower id -> latest reported fire (x, y)
+        self.visits_done = 0     # index into self.towers of the tower being handled
+        self.navigate_since = None  # when NAVIGATE started waiting for the current tower
         self.goal = None         # goal currently sent to dstar_nav, or None
         self.goal_sent_at = None
         self.hold_goals_until = None  # after a cancel, so the cancel can't overtake the next goal
         self.mode = None
         self.create_timer(0.5, self.tick)
-        self.get_logger().info('Fire reports on %s; %d fire(s) per mission%s'
-                               % (report_topic, self.fires_to_visit,
-                                  ', then return home' if self.return_home else ''))
+        self.get_logger().info('Towers in order: %s (reports on /<tower>/fire_reports)%s'
+                               % (', '.join(self.towers), ', then return home' if self.return_home else ''))
         self.set_mode(IDLE, 'start')
 
     # ---------------------------------------------------------------- helpers
@@ -95,6 +96,7 @@ class MissionManager(Node):
         self.get_logger().info('MODE %s -> %s (%s)' % (self.mode, mode, reason))
         self.mode = mode
         self.goal = None  # each NAVIGATE / RETURN sends a fresh goal from tick()
+        self.navigate_since = self.get_clock().now() if mode == NAVIGATE else None
         self.mode_pub.publish(String(data=mode))
         self.tick()
 
@@ -105,8 +107,8 @@ class MissionManager(Node):
             return None
         return (tf.transform.translation.x, tf.transform.translation.y)
 
-    def near(self, xy, points):
-        return any(math.dist(xy, q) < self.dedupe_radius for q in points)
+    def current_tower(self):
+        return self.towers[self.visits_done] if self.visits_done < len(self.towers) else None
 
     def send_goal(self, xy, what):
         # /goal_pose is not latched: wait until dstar_nav (on the laptop) is actually
@@ -135,26 +137,28 @@ class MissionManager(Node):
         else:
             self.get_logger().info('Alarm heard in %s; ignored' % self.mode, throttle_duration_sec=5.0)
 
-    def report_callback(self, msg):
+    def report_callback(self, tower, msg):
         frame = msg.header.frame_id.lstrip('/')
         if frame != self.map_frame:
-            self.get_logger().warn('Fire report in frame %r ignored; must be %r' % (frame, self.map_frame))
+            self.get_logger().warn('%s fire report in frame %r ignored; must be %r'
+                                   % (tower, frame, self.map_frame), throttle_duration_sec=10.0)
             return
         xy = (msg.pose.position.x, msg.pose.position.y)
         if not all(math.isfinite(v) for v in xy):
             return
-        if self.near(xy, self.visited) or self.near(xy, self.pending):
-            return  # same fire reported again
-        self.pending.append(xy)
-        self.get_logger().info('Fire report queued: (%.2f, %.2f); %d pending'
-                               % (xy[0], xy[1], len(self.pending)))
-        self.tick()
+        old = self.reports.get(tower)
+        self.reports[tower] = xy
+        if old is None or math.dist(old, xy) > 0.25:
+            self.get_logger().info('%s reports fire at (%.2f, %.2f)' % (tower, xy[0], xy[1]))
+        if old is None:
+            self.tick()
 
     def reached_callback(self, msg):
         if not msg.data or self.goal is None:
             return  # e.g. an RViz goal finishing while no mission goal is active
         if self.mode == NAVIGATE:
-            self.set_mode(SEEK, 'reached fire %d/%d' % (self.visits_done + 1, self.fires_to_visit))
+            self.set_mode(SEEK, 'reached %s fire (%d/%d)'
+                          % (self.current_tower(), self.visits_done + 1, self.fires_to_visit))
         elif self.mode == RETURN:
             self.set_mode(DONE, 'back at the start')
 
@@ -163,12 +167,13 @@ class MissionManager(Node):
             self.finish_fire('done')
 
     def finish_fire(self, how):
-        """Current fire is over (seek finished or gave up): next fire, or go home."""
+        """Current tower's fire is over (seek finished or gave up): next tower, or go home."""
+        how = '%s %s' % (self.current_tower(), how)
         self.visits_done += 1
         if self.visits_done < self.fires_to_visit:
             # force: NAVIGATE -> NAVIGATE after a timeout must still drop the old goal
-            self.set_mode(NAVIGATE, 'fire %d/%d %s, next fire' % (self.visits_done, self.fires_to_visit, how),
-                          force=True)
+            self.set_mode(NAVIGATE, 'fire %d/%d %s, next tower %s'
+                          % (self.visits_done, self.fires_to_visit, how, self.current_tower()), force=True)
         elif self.return_home:
             self.set_mode(RETURN, 'fire %d/%d %s, returning to start' % (self.visits_done, self.fires_to_visit, how))
         else:
@@ -179,9 +184,8 @@ class MissionManager(Node):
         if mode not in MODES:
             self.get_logger().warn('Unknown mode %r; use one of %s' % (msg.data, ', '.join(MODES)))
             return
-        if mode == IDLE:  # full reset
+        if mode == IDLE:  # full reset (keeps the towers' latest reports)
             self.visits_done = 0
-            self.visited.clear()
         self.set_mode(mode, 'manual /mission/set_mode')
 
     # ---------------------------------------------------------------- periodic
@@ -205,8 +209,8 @@ class MissionManager(Node):
             if (self.mode == NAVIGATE and self.navigate_timeout_s > 0
                     and (self.get_clock().now() - self.goal_sent_at).nanoseconds * 1e-9
                     > self.navigate_timeout_s):
-                self.get_logger().warn('dstar_nav did not reach fire (%.2f, %.2f) within %.0f s; giving up on it'
-                                       % (self.goal[0], self.goal[1], self.navigate_timeout_s))
+                self.get_logger().warn('dstar_nav did not reach %s fire (%.2f, %.2f) within %.0f s; giving up on it'
+                                       % (self.current_tower(), self.goal[0], self.goal[1], self.navigate_timeout_s))
                 self.cancel_pub.publish(Bool(data=True))  # stop dstar_nav chasing it
                 self.hold_goals_until = self.get_clock().now() + Duration(seconds=1.0)
                 self.finish_fire('not reached (timeout)')
@@ -216,11 +220,22 @@ class MissionManager(Node):
                 return
             self.hold_goals_until = None
         if self.mode == NAVIGATE:
-            if not self.pending:
-                self.get_logger().info('NAVIGATE: waiting for a fire report ...', throttle_duration_sec=10.0)
+            tower = self.current_tower()
+            if tower is None:  # e.g. NAVIGATE set by hand after the last tower
+                self.set_mode(RETURN if self.return_home else DONE, 'no towers left')
                 return
-            if self.send_goal(self.pending[0], 'fire %d/%d' % (self.visits_done + 1, self.fires_to_visit)):
-                self.visited.append(self.pending.pop(0))
+            if tower not in self.reports:
+                waited = (self.get_clock().now() - self.navigate_since).nanoseconds * 1e-9
+                if self.navigate_timeout_s > 0 and waited > self.navigate_timeout_s:
+                    self.get_logger().warn('No report from %s within %.0f s; skipping it'
+                                           % (tower, self.navigate_timeout_s))
+                    self.finish_fire('skipped (no report)')
+                    return
+                self.get_logger().info('NAVIGATE: waiting for a fire report from %s ...' % tower,
+                                       throttle_duration_sec=10.0)
+                return
+            self.send_goal(self.reports[tower], '%s fire, %d/%d'
+                           % (tower, self.visits_done + 1, self.fires_to_visit))
         elif self.mode == RETURN:
             if self.home is None:
                 self.home = (0.0, 0.0)  # Cartographer's map origin is where SLAM started

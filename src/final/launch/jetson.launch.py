@@ -7,9 +7,9 @@ mission_manager. fire_detector.py is NOT started here: it runs on the Jetson hos
   ros2 launch final jetson.launch.py
   ros2 launch final jetson.launch.py bringup:=false     # bringup already running
 
-Mission: idle until the alarm, then for each of `fires` fire reports (on /fire_reports,
-from the watchtowers or published by hand) D* drives there and fire_seek handles it;
-finally D* drives back to the start pose. See mission_manager_node.py.
+Mission: idle until the alarm, then for each tower in `towers` order, D* drives to that
+tower's latest fire report (/<tower>/fire_reports, from fire_tower_node or published by
+hand) and fire_seek handles it; finally D* drives back to the start pose. See mission_manager_node.py.
 
 Requires both workspaces sourced: /ros_ws/turtlebot3_ws then /ros_ws/ENEE408I.
 """
@@ -59,9 +59,9 @@ def generate_launch_description():
     arg = LaunchConfiguration
     args = [
         DeclareLaunchArgument('bringup', default_value='true', description='start turtlebot3_bringup robot.launch.py'),
-        DeclareLaunchArgument('fires', default_value='2', description='fires to visit before returning'),
+        DeclareLaunchArgument('towers', default_value='tower1,tower2',
+                              description='tower ids in visiting order (comma-separated), one fire each'),
         DeclareLaunchArgument('return_home', default_value='true'),
-        DeclareLaunchArgument('report_topic', default_value='/fire_reports'),
         DeclareLaunchArgument('alarm_template', default_value=os.path.join(share, 'alarm_template.npz')),
         DeclareLaunchArgument('mic_name', default_value='USB Composite,C270',
                               description='microphone names in priority order (comma-separated, partial match)'),
@@ -83,9 +83,8 @@ def generate_launch_description():
 
     nodes = [
         Node(package='final', executable='mission_manager', name='mission_manager', output='screen',
-             parameters=[{'fires_to_visit': typed('fires', int),
+             parameters=[{'towers': typed('towers', str),
                           'return_home': typed('return_home', bool),
-                          'report_topic': arg('report_topic'),
                           'navigate_timeout_s': typed('navigate_timeout', float)}]),
         Node(package='final', executable='alarm_node', name='alarm_detector', output='screen',
              parameters=[{'template': arg('alarm_template'), 'device_name': arg('mic_name')}]),

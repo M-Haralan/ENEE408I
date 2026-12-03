@@ -2,7 +2,7 @@
 # Start everything that runs on the Jetson: fire_detector.py on the host OS (GPU),
 # then jetson.launch.py inside the ros_bridge container. Ctrl+C stops both.
 #
-#   ~/start_jetson.sh fires:=2                          # args go to jetson.launch.py
+#   ~/start_jetson.sh towers:=tower1,tower2                          # args go to jetson.launch.py
 #   STREAM_PORT=0 ~/start_jetson.sh bringup:=false      # no browser view, bringup already up
 set -euo pipefail
 

@@ -15,8 +15,8 @@ Per camera frame:
      (positions within `assoc_m` of each other); its median position is then published.
 
 Published:
-  /fire_reports          geometry_msgs/PoseStamped, frame `map`, every `report_period_s` for each
-                         confirmed lit candle (mission_manager ignores repeats of the same fire)
+  /<tower_id>/fire_reports  geometry_msgs/PoseStamped, frame `map`, every `report_period_s`: the
+                         centre (mean) of all confirmed lit candles (mission_manager keeps the latest)
   /<tower_id>/candles    geometry_msgs/PoseArray (map) of all confirmed lit candles, for RViz
   TF map -> <tower_id>_camera (static), so RViz shows where the tower thinks its camera is
 
@@ -200,7 +200,7 @@ class FireTower(Node):
         self.tracker = CandleTracker(float(p('assoc_m', 0.4)), int(p('min_hits', 10)),
                                      float(p('track_timeout_s', 5.0)))
 
-        self.report_pub = self.create_publisher(PoseStamped, '/fire_reports', 10)
+        self.report_pub = self.create_publisher(PoseStamped, '/%s/fire_reports' % self.tower_id, 10)
         self.candles_pub = self.create_publisher(PoseArray, '/%s/candles' % self.tower_id, 10)
         self.tf_static = StaticTransformBroadcaster(self)
         self.publish_camera_tf()
@@ -212,6 +212,7 @@ class FireTower(Node):
         self.get_logger().info('Models ready (depth on %s)' % ('GPU' if getattr(self.depth, 'gpu', False) else 'CPU'))
         self.last_report = 0.0
         self.reported = set()
+        self.last_center_count = 0
 
     def publish_camera_tf(self):
         t = TransformStamped()
@@ -258,16 +259,25 @@ class FireTower(Node):
         array.header.frame_id, array.header.stamp = self.map_frame, stamp
         for t in confirmed:
             x, y, z = (float(v) for v in t.position)
-            msg = PoseStamped()
-            msg.header.frame_id, msg.header.stamp = self.map_frame, stamp
-            msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = x, y, z
-            msg.pose.orientation.w = 1.0
-            self.report_pub.publish(msg)
-            array.poses.append(msg.pose)
+            pose = Pose()
+            pose.position.x, pose.position.y, pose.position.z = x, y, z
+            pose.orientation.w = 1.0
+            array.poses.append(pose)
             if id(t) not in self.reported:
                 self.reported.add(id(t))
                 self.get_logger().info('Lit candle confirmed at map (%.2f, %.2f), height %.2f m (%d frames)'
                                        % (x, y, z, t.hits))
+        # One report: the centre of all confirmed lit candles.
+        cx, cy, cz = (float(v) for v in np.mean([t.position for t in confirmed], axis=0))
+        msg = PoseStamped()
+        msg.header.frame_id, msg.header.stamp = self.map_frame, stamp
+        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = cx, cy, cz
+        msg.pose.orientation.w = 1.0
+        self.report_pub.publish(msg)
+        if len(confirmed) != self.last_center_count:
+            self.last_center_count = len(confirmed)
+            self.get_logger().info('Reporting centre of %d lit candle(s) at map (%.2f, %.2f)'
+                                   % (len(confirmed), cx, cy))
         self.candles_pub.publish(array)
 
 
@@ -308,7 +318,7 @@ def main():
     if not cap.isOpened():
         node.get_logger().error('Cannot open camera %s (ls /dev/video*)' % node.camera)
         return
-    node.get_logger().info('%s running: camera %s, publishing /fire_reports' % (node.tower_id, node.camera))
+    node.get_logger().info('%s running: camera %s, publishing /%s/fire_reports' % (node.tower_id, node.camera, node.tower_id))
     bad = 0
     try:
         while rclpy.ok():
