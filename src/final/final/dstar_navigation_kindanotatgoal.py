@@ -39,12 +39,13 @@ class DStarNavigation(Node):
     MAX_LINEAR = 0.11
     MAX_ANGULAR = 0.35
     GOAL_STANDOFF_M = 0.05      # closest an approach point may be to the goal
-    # Arrival radius: within this distance of the goal, with a clear line of sight,
-    # the goal counts as reached (/dstar/goal_reached). Approach points are chosen
-    # inside it. It must be larger than what clearance inflation (CLEARANCE_M) and
-    # the LiDAR front stop (FRONT_STOP_M) allow next to an object at the goal, or a
-    # goal on/near an object (e.g. the fire) can never be reached.
-    GOAL_TOLERANCE_M = 0.40
+    # Arrival. If the goal point itself is reachable, the robot drives to it and the
+    # goal counts as reached within GOAL_TOLERANCE_M (/dstar/goal_reached). If it is
+    # not (on/inside an object, or within the clearance inflation of one), the robot
+    # stops at the closest reachable point with line of sight within APPROACH_RADIUS_M.
+    # The LiDAR front stop blocking the robot within APPROACH_RADIUS_M also counts.
+    GOAL_TOLERANCE_M = 0.05     # the final waypoint (the goal itself) uses this, not WAYPOINT_TOLERANCE
+    APPROACH_RADIUS_M = 0.50
     # Cells this close to the goal are ignored by the line-of-sight check: the goal
     # point may sit on the object itself, which is mapped as occupied.
     GOAL_OBJECT_RADIUS_M = 0.15
@@ -57,6 +58,8 @@ class DStarNavigation(Node):
         self.FRONT_STOP_M = self.declare_parameter('front_stop_m', self.FRONT_STOP_M).value
         self.CLEARANCE_M = self.declare_parameter('clearance_m', self.CLEARANCE_M).value
         self.GOAL_TOLERANCE_M = float(self.declare_parameter('goal_tolerance_m', self.GOAL_TOLERANCE_M).value)
+        self.APPROACH_RADIUS_M = float(self.declare_parameter('approach_radius_m', self.APPROACH_RADIUS_M).value)
+        self.target_is_goal = False  # current GOAL-mode target is the goal itself (not an approach point)
         self.base_frame = self.declare_parameter('base_frame', 'base_link').value
         self.map_frame = self.declare_parameter('map_frame', 'map').value
         # Cartographer publishes /map as transient-local; match it.
@@ -117,7 +120,8 @@ class DStarNavigation(Node):
         print('RViz: 2D Goal Pose. /goal_pose and /move_base_simple/goal supported.')
         print('Only this node should publish /cmd_vel. No automatic 360-degree scan.')
         print('Goal-directed exploration: prefer visible progress, then safe detours around walls.')
-        print(f'Goal reached within {self.GOAL_TOLERANCE_M:.2f} m of the goal (with line of sight).')
+        print(f'Goal reached within {self.GOAL_TOLERANCE_M:.2f} m of the goal; if the goal is blocked, '
+              f'at the closest reachable point within {self.APPROACH_RADIUS_M:.2f} m.')
 
     def cancel_callback(self, msg):
         if msg.data and self.goal_xy is not None:
@@ -425,10 +429,14 @@ class DStarNavigation(Node):
         return True
 
     def choose_standoff(self, reachable, raw, msg, pose):
-        """Select a reachable approach point inside the arrival radius, with a clear view."""
+        """The goal cell itself if reachable; otherwise the closest reachable approach
+        point within APPROACH_RADIUS_M that has a clear view of the goal."""
+        goal_cell = self.cell_of(self.goal_xy, msg)
+        if goal_cell in reachable:
+            return goal_cell
         resolution = msg.info.resolution
         minimum = self.GOAL_STANDOFF_M
-        maximum = max(minimum + resolution, self.GOAL_TOLERANCE_M)
+        maximum = max(minimum + resolution, self.APPROACH_RADIUS_M)
         candidates = []
         for cell, steps in reachable.items():
             xy = self.world_of(cell, msg)
@@ -549,6 +557,13 @@ class DStarNavigation(Node):
             traveled += segment
         if actual_start != start:
             self.waypoints.insert(0, self.world_of(start, msg))
+        self.target_is_goal = mode == 'GOAL' and target == goal
+        if self.target_is_goal and (not self.waypoints or self.waypoints[-1] == self.world_of(target, msg)):
+            # Route reaches the goal cell: finish on the exact goal point, not the cell centre.
+            if self.waypoints:
+                self.waypoints[-1] = tuple(self.goal_xy)
+            else:
+                self.waypoints = [tuple(self.goal_xy)]
         self.path_index = 0
         self.plan_at = time.monotonic()
         self.last_notice = None
@@ -583,12 +598,12 @@ class DStarNavigation(Node):
         x, y, yaw = pose
         distance_to_goal = math.dist((x, y), self.goal_xy)
         if now - self.last_status_at >= 5.0:
-            print(f'Distance to goal: {distance_to_goal:.2f} m | Arrival radius: {self.GOAL_TOLERANCE_M:.2f} m | Mode: {self.mode}', flush=True)
+            print(f'Distance to goal: {distance_to_goal:.2f} m | Goal tolerance: {self.GOAL_TOLERANCE_M:.2f} m | Mode: {self.mode}', flush=True)
             self.last_status_at = now
         # Never declare success behind a wall or in unmapped space.
-        # Arrived: inside the arrival radius, or at the approach point chosen inside
-        # it (which can leave the robot up to WAYPOINT_TOLERANCE further out).
-        at_approach = (self.mode == 'GOAL' and self.target_xy is not None
+        # Arrived: at the goal, or (goal not reachable) at the approach point chosen
+        # for it, which has a clear view of the goal by construction.
+        at_approach = (self.mode == 'GOAL' and not self.target_is_goal and self.target_xy is not None
                        and math.dist((x, y), self.target_xy) <= self.WAYPOINT_TOLERANCE)
         if distance_to_goal <= self.GOAL_TOLERANCE_M or at_approach:
             raw = self.raw_grid(self.map_msg)
@@ -644,7 +659,9 @@ class DStarNavigation(Node):
                 return
         while self.path_index < len(self.waypoints):
             wx, wy = self.waypoints[self.path_index]
-            if math.dist((wx,wy), (x,y)) >= self.WAYPOINT_TOLERANCE:
+            final_goal = self.target_is_goal and self.path_index == len(self.waypoints) - 1
+            tolerance = min(self.GOAL_TOLERANCE_M, self.WAYPOINT_TOLERANCE) if final_goal else self.WAYPOINT_TOLERANCE
+            if math.dist((wx,wy), (x,y)) >= tolerance:
                 break
             self.path_index += 1
         if self.path_index >= len(self.waypoints):
@@ -677,6 +694,14 @@ class DStarNavigation(Node):
                 if self.blocked_scan_count >= 4:
                     if self.mode == 'FRONTIER':
                         self.abandon_target('Persistent obstacle ahead; selecting another safe frontier.', pose)
+                    elif distance_to_goal <= self.APPROACH_RADIUS_M:
+                        # The obstacle is at the goal (e.g. the candle's stand): as close as we get.
+                        self.stop()
+                        print(f'Goal blocked by an obstacle {self.front_distance:.2f} m ahead; '
+                              f'stopping {distance_to_goal:.2f} m from goal.', flush=True)
+                        self.reached_pub.publish(Bool(data=True))
+                        self.goal_xy = None
+                        self.reset_path()
                     else:
                         self.reset_path()
                         self.notice('Obstacle on goal route; replanning from updated map.')
