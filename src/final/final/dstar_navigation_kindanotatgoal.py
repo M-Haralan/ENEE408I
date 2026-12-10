@@ -24,7 +24,7 @@ from final.dstar_cartographer import DStarLite, find_frontiers, render_active_pa
 
 class DStarNavigation(Node):
     # Robot center clearance on the occupancy grid; tune for your robot/world.
-    CLEARANCE_M = 0.30  # Confirmed occupied cells: keep full robot clearance.
+    CLEARANCE_M = 0.20  # Confirmed occupied cells: keep full robot clearance.
     UNKNOWN_CLEARANCE_M = 0.00  # Unknown cells are blocked, but not inflated into known free space.
     START_BLOCKED_RETRY_SECONDS = 2.0
     FRONT_STOP_M = 0.31
