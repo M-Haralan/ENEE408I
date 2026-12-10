@@ -62,7 +62,9 @@ def generate_launch_description():
     args = [
         DeclareLaunchArgument('bringup', default_value='true', description='start turtlebot3_bringup robot.launch.py'),
         DeclareLaunchArgument('towers', default_value='tower1,tower2',
-                              description='tower ids in visiting order (comma-separated), one fire each'),
+                              description='tower ids in visiting order (comma-separated)'),
+        DeclareLaunchArgument('fires_per_tower', default_value='1',
+                              description="fires at each tower: one number, or one per tower such as '2,1'"),
         DeclareLaunchArgument('return_home', default_value='true'),
         DeclareLaunchArgument('alarm_template', default_value=os.path.join(share, 'alarm_template.npz')),
         DeclareLaunchArgument('mic_name', default_value='USB Composite,C270',
@@ -88,6 +90,7 @@ def generate_launch_description():
     nodes = [
         Node(package='final', executable='mission_manager', name='mission_manager', output='screen',
              parameters=[{'towers': typed('towers', str),
+                          'fires_per_tower': typed('fires_per_tower', str),
                           'return_home': typed('return_home', bool),
                           'navigate_timeout_s': typed('navigate_timeout', float),
                           'seek_radius_m': typed('seek_radius', float)}]),

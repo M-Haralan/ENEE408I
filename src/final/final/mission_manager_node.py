@@ -32,6 +32,9 @@ Manual override / testing (any mode, any time):
 
 Parameters
   towers          (str, 'tower1,tower2')  tower ids, comma-separated, in visiting order
+  fires_per_tower (str, '1')  fires to handle at each tower: one number for all towers,
+                  or one per tower in `towers` order ('2,1'; 0 skips that tower). A tower's
+                  fires are done back to back, each after a new report from it.
   navigate_timeout_s (float, 180.0)  per tower: give up waiting for its report / reaching
                   its fire after this long (0 = never)
   seek_radius_m   (float, 0.3)  NAVIGATE ends early within this distance of the goal if
@@ -61,7 +64,13 @@ class MissionManager(Node):
         self.towers = [t.strip().strip('/') for t in str(p('towers', 'tower1,tower2')).split(',') if t.strip()]
         if not self.towers:
             raise ValueError('parameter towers is empty')
-        self.fires_to_visit = len(self.towers)
+        counts = [int(c) for c in str(p('fires_per_tower', '1')).split(',')]
+        if len(counts) == 1:
+            counts *= len(self.towers)
+        if len(counts) != len(self.towers) or min(counts) < 0 or sum(counts) == 0:
+            raise ValueError('fires_per_tower needs one count, or one per tower, not all 0')
+        self.visits = [t for t, n in zip(self.towers, counts) for _ in range(n)]  # one entry per fire
+        self.fires_to_visit = len(self.visits)
         self.navigate_timeout_s = float(p('navigate_timeout_s', 180.0))
         self.seek_radius_m = float(p('seek_radius_m', 0.3))
         self.return_home = bool(p('return_home', True))
@@ -85,15 +94,15 @@ class MissionManager(Node):
 
         self.home = None if math.isnan(hx) or math.isnan(hy) else (hx, hy)
         self.reports = {}        # tower id -> latest reported fire (x, y)
-        self.visits_done = 0     # index into self.towers of the tower being handled
+        self.visits_done = 0     # index into self.visits of the fire being handled
         self.navigate_since = None  # when NAVIGATE started waiting for the current tower
         self.goal = None         # goal currently sent to dstar_nav, or None
         self.goal_sent_at = None
         self.hold_goals_until = None  # after a cancel, so the cancel can't overtake the next goal
         self.mode = None
         self.create_timer(0.5, self.tick)
-        self.get_logger().info('Towers in order: %s (reports on /<tower>/fire_reports)%s'
-                               % (', '.join(self.towers), ', then return home' if self.return_home else ''))
+        self.get_logger().info('Fires in order: %s (reports on /<tower>/fire_reports)%s'
+                               % (', '.join(self.visits), ', then return home' if self.return_home else ''))
         self.set_mode(IDLE, 'start')
 
     # ---------------------------------------------------------------- helpers
@@ -115,7 +124,9 @@ class MissionManager(Node):
         return (tf.transform.translation.x, tf.transform.translation.y)
 
     def current_tower(self):
-        return self.towers[self.visits_done] if self.visits_done < len(self.towers) else None
+        if self.visits_done >= self.fires_to_visit:
+            return None
+        return self.visits[self.visits_done]
 
     def send_goal(self, xy, what):
         # /goal_pose is not latched: wait until dstar_nav (on the laptop) is actually
@@ -192,6 +203,7 @@ class MissionManager(Node):
 
     def finish_fire(self, how):
         """Current tower's fire is over (seek finished or gave up): next tower, or go home."""
+        self.reports.pop(self.current_tower(), None)  # a repeat visit needs a new report
         how = '%s %s' % (self.current_tower(), how)
         self.visits_done += 1
         if self.visits_done < self.fires_to_visit:
